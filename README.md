@@ -1,85 +1,63 @@
 # claude-quota-shadow
 
-High-throughput, cache-aware HTTP/1.1 passthrough and active history-governance proxy for Anthropic `/v1/messages` clients (including Claude Code).
+Long coding sessions with Claude burn through usage limits quickly because every new turn re-sends old terminal logs, verbose past replies, and dozens of tool definitions. `claude-quota-shadow` is a lightweight local proxy that sits between your Claude client and the Anthropic API to trim that wasted input without breaking prompt caching or losing important errors and code context.
 
-## What It Does
+By default, the local proxy runs in pure passthrough mode and forwards every byte unchanged while logging sizes only. You decide when to turn compression on, and you can switch any optimization off immediately by deleting a single flag file. Nothing is ever modified without your explicit opt-in.
 
-`claude-quota-shadow` sits locally between your Anthropic API client and upstream (`https://api.anthropic.com` or a local upstream proxy):
+## How It Works
 
-1. **Zero-overhead passthrough & shadow telemetry (`cqshadow/proxy.py`, `cqshadow/analyze.py`)**:
-   - Streams HTTP/1.1 & SSE responses chunk-by-chunk with `TCP_NODELAY`, Linux `TCP_QUICKACK`, IPv4-first connect, and upstream keep-alive pooling.
-   - Runs a separate low-priority analysis worker (`os.nice(19)`) that logs **sizes only** (never message content) to `state/shadow.jsonl`.
-2. **Cache-priced active history governor (`cqshadow/active.py`)**:
-   - **Kill-switch gated**: active rewriting is OFF unless `state/active.on` exists; deleting the flag disables rewriting immediately with zero restart.
-   - **Cold-TTL free rewrites + warm payback gating**: never breaks an active Anthropic prompt cache (`5m` or `1h` TTL) unless measured downstream savings beat the exact cache-write break-even cost.
-   - **Envelope-invariant zero-parse wire splice**: C99 (`_fast_scan.c`) + SHA-256 prefix authentication handles rolling `cache_control` markers and dynamic `system`/`metadata`/`max_tokens` headers in `<1 ms` p50 on warm multi-turn sessions.
-   - **Lossless disk-backed blob store**: original tool outputs are saved on disk with collision-widening SHA-256 handles so nothing is lost.
-3. **Opt-in cache-economics-gated levers**:
-   - **Stale assistant prose compaction** (`state/active_prose.on` or `CQ_ACTIVE_PROSE=1`, default OFF): compacts verbose assistant `text` blocks strictly inside `[0..w)` while preserving 100% of signed `thinking` blocks, `tool_use` blocks, user constraints, and recent messages (`>= w`).
-   - **Cold-init + monotonic-union tool catalog pruning** (`state/active_tools.on` or `CQ_ACTIVE_TOOLS=1`, default OFF): prunes large tool catalogs (`>= 15` tools) on cold starts / TTL expirations, freezes `tools` during warm turns to avoid KV-cache thrashing, and monotonically appends newly demanded tools on topic shifts.
-4. **Anthropic Prompt-Cache Economics Replay Harness (`cqshadow/econ_replay.py`)**:
-   - Deterministic prefix-match billing simulator (`0.10x` cache read, `1.25x` 5m cache write / `2.00x` 1h write, `1.00x` uncached) verifying net billed-token impact before enabling any lever live.
+Because the local proxy runs on `127.0.0.1:8743`, every request from your client (such as Claude Code) passes through it on the way to `https://api.anthropic.com`. Streaming responses return chunk by chunk with no buffering delay, while a separate low-priority background worker estimates how much space each compression lever would save (`Claude Client -> claude-quota-shadow (127.0.0.1:8743) -> Anthropic API`).
 
-## Measured Prompt-Cache Replay Results
+That separation between shadow measurement and active rewriting lets you observe real savings on your own workload before changing a single byte of live traffic. Yet measuring raw character savings alone is not enough, because careless compression can actually raise your API bill.
 
-Across 6 multi-turn workloads (prose-heavy warm, log-heavy warm, 150-tool MCP fleet with topic shift, idle-TTL resume, short large-catalog warm, and 4-domain multi-topic oscillation) via `python3 -m cqshadow.econ_replay`:
+## Why Naive Compression Backfires
 
-| Policy | Total Billed Tokens | vs Raw | vs Tool-Only Active | Warm Cache Breaks | Safety & Recall |
+Careless compression raises your API bill because Anthropic prompt caching bills unchanged prefix tokens at `0.10x` of the base rate, while writing new cached tokens costs `1.25x` on a 5-minute cache (or `2.00x` on a 1-hour cache). Since Anthropic matches the cached prefix strictly from the start in the order `tools -> system -> messages`, changing a single tool definition or editing an older cached message invalidates everything after that point.
+
+When a proxy blindly trims tools or rewrites old messages on every turn, that cache invalidation forces the API to re-bill the entire conversation at `1.25x` instead of reading it at `0.10x`. Therefore, `claude-quota-shadow` tracks each session's cache lifetime and only rewrites history when a session starts fresh, after a cache timeout expires, or when measured future read savings outweigh the one-time rewrite cost.
+
+## Three Opt-In Savings Levers
+
+Because each part of a prompt obeys different cache rules, `claude-quota-shadow` keeps all three savings levers behind separate instant kill switches. Deleting a lever's flag file turns it off on the very next request with zero restart required.
+
+- **Old tool output compression (`state/active.on`)**: Compresses repetitive old command logs, test output, and large listings while keeping your recent messages untouched and preserving errors, stack traces, and file paths. Every compressed output is saved verbatim in `state/blobs/` by its SHA-256 hash so the original text stays recoverable on disk.
+- **Old assistant prose compaction (`state/active_prose.on` or `CQ_ACTIVE_PROSE=1`, default off)**: Shortens verbose narration in older assistant replies inside the archive window without touching recent turns. It never alters `thinking` blocks (preserving Anthropic cryptographic signatures), tool calls, user prompts, or error outputs.
+- **Cache-safe tool catalog pruning (`state/active_tools.on` or `CQ_ACTIVE_TOOLS=1`, default off)**: When a client sends 15 or more tool schemas, this lever keeps core tools plus tools relevant to your prompt while the session is cold, then freezes the list while the cache is warm. If your conversation switches topics mid-session, it appends only the newly needed tools instead of dropping old ones, avoiding repeated cache resets.
+
+To verify that these three levers save real billed tokens rather than merely shrinking raw JSON, the repository includes a deterministic Anthropic prompt-cache billing simulator (`python3 -m cqshadow.econ_replay`). It replays full multi-turn conversations under Anthropic's exact cache-prefix matching rules so you can inspect the net cost impact before enabling any switch live.
+
+## Measured Billing Results
+
+Running that billing simulator across six multi-turn coding workloads (prose-heavy sessions, heavy test logs, a 150-tool MCP catalog with a topic shift, idle cache timeouts, short large-catalog sessions, and a 4-domain alternating workflow) measures exact net billed tokens. In the table below, compare both total billed tokens (`0.10x` cache reads, `1.25x` cache writes, and `1.00x` uncached input) and warm cache breaks across each strategy.
+
+| Strategy | Total Billed Tokens | Savings vs Raw | Savings vs Default Active | Warm Cache Breaks | Safety & Recall |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| `P0_raw` (unmodified) | 2,455,149 | 0.00% | -7.82% | 0 | PASS |
-| `P1_active_tool_only` (default active) | 2,277,133 | +7.25% | 0.00% | 1 | PASS |
-| `P3_active_prose_gated` (`CQ_ACTIVE_PROSE=1`) | 2,106,975 | +14.18% | +7.47% | 1 | PASS |
-| `P4_tools_naive_per_turn` (anti-pattern) | 3,572,386 | **-45.51%** | **-56.88%** | **24** | PASS |
-| `P5_tools_cold_monotonic` (`CQ_ACTIVE_TOOLS=1`) | 2,066,100 | +15.85% | +9.27% | 4 | PASS |
-| `P6_combined_gated` (prose + monotonic tools) | 1,891,470 | **+22.96%** | **+16.94%** | 4 | PASS |
+| Unmodified baseline (`P0_raw`) | 2,455,149 | 0.00% | -7.82% | 0 | PASS |
+| Old tool outputs only (`state/active.on`) | 2,277,133 | +7.25% | 0.00% | 1 | PASS |
+| Tool outputs + gated old prose (`active_prose.on`) | 2,106,975 | +14.18% | +7.47% | 1 | PASS |
+| Naive per-turn tool pruning (anti-pattern) | 3,572,386 | **-45.51%** | **-56.88%** | **24** | PASS |
+| Cache-safe monotonic tool pruning (`active_tools.on`) | 2,066,100 | +15.85% | +9.27% | 4 | PASS |
+| Combined gated prose + monotonic tools | 1,891,470 | **+22.96%** | **+16.94%** | 4 | PASS |
 
-> Key takeaway: naive per-turn tool pruning (`P4`) breaks the `tools -> system -> messages` KV cache prefix on topic oscillation and increases billed tokens by up to 5x (`-401.9%` on `W6_multi_topic_oscillation`). Cold-init + monotonic-union gating (`P5`/`P6`) avoids thrashing while delivering `+16.94%` additional billed-token savings over tool-output compression alone.
+The contrast in that table shows why cache-aware gating matters so much in real sessions. Naive per-turn tool pruning caused 24 warm cache breaks and increased total billed tokens by 45.51% (more than 5x higher on the alternating 4-domain workload), whereas combining cache-safe prose compaction with monotonic tool pruning cut total billed tokens by 22.96% while passing every safety and tool-recall check, ready to run locally in under a minute.
 
 ## Quick Start
 
-### 1. Build the optional C99 fast scanner (recommended)
+Running the proxy locally in under a minute requires only Python 3.10 or newer plus a standard C compiler (`cc`) for the optional fast scanner. Follow these four steps from the repository root to verify the installation, start the proxy, connect your client, and control the kill switches:
 
-```bash
-make build-ext
-```
+- **Build and test**: Run `make test` to compile the C99 scanner (`vendor/claude_quota_frontier/_fast_scan.so`) and run all 48 unit and proxy tests.
+- **Start the proxy**: Run `python3 -m cqshadow.proxy --port 8743 --upstream https://api.anthropic.com` to start in shadow passthrough mode (forwards every byte unchanged).
+- **Connect your client**: Set `ANTHROPIC_BASE_URL=http://127.0.0.1:8743` in your shell and check live health anytime with `curl -s http://127.0.0.1:8743/_cqshadow/health`.
+- **Toggle savings levers or replay**: Create `state/active.on` for tool-output compression, `state/active_prose.on` for gated old prose, or `state/active_tools.on` for monotonic tool pruning; delete `state/active.on` to revert to pure passthrough immediately, or run `make replay` to reproduce the billing benchmark above.
 
-If `_fast_scan.so` is not compiled, all Python fallbacks continue to work transparently.
+Even with all three savings levers turned on, the proxy enforces strict safety guardrails so an unexpected payload never disrupts a live session. Every switch can also be verified safely in shadow mode before forwarding any rewritten traffic.
 
-### 2. Run the test suite
+## Safety Guarantees
 
-```bash
-make test
-```
+Those safety guardrails ensure every forwarding and rewriting path fails open, keeps prompt data private, and preserves Anthropic API contracts. If any rewrite helper encounters malformed input or raises an error, the proxy records only the exception type and forwards your exact original request bytes untouched.
 
-### 3. Run the proxy
-
-```bash
-python3 -m cqshadow.proxy \
-  --port 8743 \
-  --upstream https://api.anthropic.com
-```
-
-Point your client at `http://127.0.0.1:8743` (for example `ANTHROPIC_BASE_URL=http://127.0.0.1:8743`).
-
-### 4. Instant Kill-Switch Controls
-
-- Enable active tool-output governance: `touch state/active.on` (disable: `rm state/active.on`)
-- Enable opt-in stale assistant prose compaction: `touch state/active_prose.on` (or `CQ_ACTIVE_PROSE=1`)
-- Enable opt-in cold+monotonic tool catalog pruning: `touch state/active_tools.on` (or `CQ_ACTIVE_TOOLS=1`)
-- Inspect live health & latency telemetry: `curl -s http://127.0.0.1:8743/_cqshadow/health`
-
-### 5. Run the Prompt-Cache Economics Replay Benchmark
-
-```bash
-python3 -m cqshadow.econ_replay
-```
-
-## Safety Invariants
-
-- **Fail-open forwarding**: any rewrite or analysis exception logs the error type and forwards the exact original request bytes untouched.
-- **No content logging**: `state/shadow.jsonl` and `state/active.jsonl` record sizes, timings, and counters only.
-- **Signed thinking immunity**: `thinking` blocks (signed or unsigned), `tool_use` blocks, `is_error` tool results, and user constraints are never mutated.
+Telemetry logs in `state/shadow.jsonl` and `state/active.jsonl` store only byte counts, token estimates, timings, and counters, so prompt text and API keys are never written to disk logs. Inside message history, `thinking` blocks, `tool_use` blocks, `is_error` tool results, and recent turns stay strictly untouched, and the proxy binds to `127.0.0.1` by default so it is never exposed to the network.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+This safety-first proxy is open-source software licensed under the MIT License. See [LICENSE](LICENSE) for full license terms and [SECURITY.md](SECURITY.md) for security details and vulnerability reporting instructions.
