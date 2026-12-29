@@ -1,8 +1,12 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="claude-quota-shadow logo" width="780" />
+</p>
+
 # claude-quota-shadow
 
 Long coding sessions with Claude burn through usage limits quickly because every new turn re-sends old terminal logs, verbose past replies, and dozens of tool definitions. `claude-quota-shadow` is a lightweight local proxy that sits between your Claude client and the Anthropic API to trim that wasted input without breaking prompt caching or losing important errors and code context.
 
-By default, the local proxy runs in pure passthrough mode and forwards every byte unchanged while logging sizes only. You decide when to turn compression on, and you can switch any optimization off immediately by deleting a single flag file. Nothing is ever modified without your explicit opt-in.
+Before trimming any wasted input, the proxy starts in pure passthrough mode and forwards every byte unchanged while logging sizes only. You decide when to turn compression on, and you can switch any optimization off immediately by deleting a single flag file. Nothing is ever modified without your explicit opt-in.
 
 ## How It Works
 
@@ -60,4 +64,4 @@ Telemetry logs in `state/shadow.jsonl` and `state/active.jsonl` store only byte 
 
 ## License
 
-This safety-first proxy is open-source software licensed under the MIT License. See [LICENSE](LICENSE) for full license terms and [SECURITY.md](SECURITY.md) for security details and vulnerability reporting instructions.
+This safety-first proxy is open-source software licensed under the MIT License. See [LICENSE](LICENSE) for full license terms and [SECURITY.md](SECURITY.md) for security details and vulnerability reporting instructions. Contributions and issue reports are welcome once you run `make test` locally.
