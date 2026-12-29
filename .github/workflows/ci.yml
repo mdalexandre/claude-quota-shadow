@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build C99 fast scanner and run full test suite
+        run: make test
+      - name: Verify Python fallback without C99 extension
+        run: |
+          make clean
+          python3 -X utf8 -c "import json, tempfile; from cqshadow.active import rewrite_body; raw = json.dumps({'model':'claude-sonnet-4-6','messages':[{'role':'user','content':'hi'}]}).encode(); out, st = rewrite_body(raw, tempfile.mkdtemp()); assert out == raw and st['skipped'] == 'short'"

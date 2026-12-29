@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claude-quota-shadow"
+version = "0.2.0"
+description = "Cache-aware HTTP/1.1 passthrough and active history-governance proxy for Anthropic /v1/messages clients"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+cq-shadow = "cqshadow.proxy:main"
+
+[tool.setuptools.packages.find]
+where = [".", "vendor"]
+include = ["cqshadow*", "claude_quota_frontier*"]

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Passes only when active mode has rewritten at least one real request with no rewrite errors.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+L="$ROOT/state/active.jsonl"
+[ -f "$ROOT/state/active.on" ] || { echo "active mode is off"; exit 1; }
+[ -s "$L" ] || { echo "no active records yet"; exit 1; }
+n=$(grep -c '"compressed"' "$L" || true)
+rw=$(grep -cE '"(compressed|dups)": [1-9]' "$L" || true)
+er=$(grep -c '"error"' "$L" || true)
+echo "records=$n rewritten=$rw errors=$er"
+[ "$rw" -gt 0 ] && [ "$er" -eq 0 ]

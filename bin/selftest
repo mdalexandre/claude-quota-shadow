@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Selftest of the shadow proxy: byte identical forwarding, streaming, size-only logging.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+exec python3 -X utf8 -m unittest -v tests.test_shadow tests.test_active
